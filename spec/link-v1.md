@@ -1,0 +1,82 @@
+# PortGate Link v1
+
+Normative wire format between the PortGate agent and a controller (host). Implemented by `src/PortGate.Server/core` (C++) and `src/PortGate.Client` (.NET). Shared test vectors: `conformance/link-v1/vectors.txt`.
+
+## Unit
+
+Every unit has a 12-byte header, big-endian, followed by `length` payload bytes.
+
+| Offset | Size | Field | Value |
+|---|---|---|---|
+| 0 | 2 | magic | `0x41 0x4C` ("AL") |
+| 2 | 1 | version | `0x01` |
+| 3 | 1 | type | see below |
+| 4 | 2 | flags | bit0 payload is CBOR, bit15 critical, others 0 |
+| 6 | 2 | channel | 0 = agent control, n = port index (1-based, order of `Capabilities.ports`) |
+| 8 | 4 | length | ≤ `maxUnitBytes` announced in `Hello` (default 65536) |
+
+A receiver validates magic, version and length **before** allocating. An unknown type without bit15 is ignored; with bit15 it closes the connection after `Error`.
+
+## Types and CBOR maps
+
+CBOR (RFC 8949) with deterministic encoding: definite lengths, shortest integer encoding, map keys are small unsigned integers in ascending order. Unknown keys are ignored.
+
+| Type | Name | Direction | Map |
+|---|---|---|---|
+| 0x01 | Hello | both | 0 version uint, 1 role tstr (`agent`/`controller`), 2 id tstr, 3 agentEpoch bstr(16) (agent), 4 platform tstr, 5 maxUnitBytes uint |
+| 0x02 | Capabilities | agent → host | 0 ports: array of {0 portId tstr, 1 instrumentId tstr, 2 ownership uint (0 none, 1 advisory, 2 enforced), 3 traceCapture uint (0 none, 1 ram, 2 durable), 4 serialSignals bool, 5 maxRecordBytes uint, 6 queuedAcquisition bool, 7 device map in force (spec/admin-v1.md § Configuration map), so a controller can compare serial settings} |
+| 0x10 | Acquire | host → agent | 0 requestId uint, 1 priority int, 2 deadlineMs uint |
+| 0x11 | Queued | agent → host | 0 requestId uint, 1 position uint |
+| 0x12 | Granted | agent → host | 0 requestId uint, 1 generation uint, 2 transferId bstr(16), 3 leaseMs uint, 4 pendingTxBytes uint, 5 uncertainTx bool, 6 unownedRxBytes uint |
+| 0x13 | Denied | agent → host | 0 requestId uint, 1 code tstr |
+| 0x14 | Renew | host → agent | 0 requestId uint, 1 generation uint (answered with Granted, same generation) |
+| 0x15 | Release | host → agent | 1 generation uint |
+| 0x16 | Revoked | agent → host | 1 generation uint, 2 code tstr |
+| 0x18 | ConfirmTransfer | host → agent | 1 generation uint, 2 transferId bstr(16) (opens write admission) |
+| 0x20 | SerialData | both | binary, not CBOR: seq u64, offset u64, generation u32, then raw bytes |
+| 0x21 | WriteStatus | agent → host | 0 seq uint, 1 accepted uint, 2 written uint, 3 result uint (0 completed, 1 partial, 2 unknown, 3 rejected), 4 code tstr |
+| 0x22 | PortEvent | agent → host | 0 kind uint (0 opened, 1 closed, 2 faulted, 3 overflow, 4 discontinuity), 1 code tstr, 2 detail tstr |
+| 0x24 | ObservedData | agent → observer | binary, not CBOR: seq u64, offset u64, generation u32, direction u8 (0 instrument → host, 1 host → instrument), then raw bytes (shared ports only; a jump in seq means discarded copies) |
+| 0x25 | PortState | agent → observer | see spec/admin-v1.md § Semaphore extensions |
+| 0x7E | Heartbeat | both | 0 monotonicMs uint |
+| 0x7F | Error | both | 0 code tstr, 1 requestId uint, 2 detail tstr |
+
+Observers enable themselves with `Observe`/`ObserveResult` (0x30/0x31, spec/admin-v1.md § Semaphore extensions) and receive `PortState`, plus `ObservedData` on shared ports. `traceCapture` is 2 on ports with sealed capture and 0 otherwise; the capture is read through administration (spec/admin-v1.md § Sealed capture). Connections opened by the agent toward the server (agent-initiated mode) carry the same units: see spec/admin-v1.md § Agent-initiated connections.
+
+## Rules
+
+1. The agent sends `Hello` and `Capabilities` on accept. The controller answers `Hello` with its `controllerId` before any other unit.
+2. A controller may write only after `Granted` **and** `ConfirmTransfer` with the same generation and transferId.
+3. Every `SerialData` from the host carries the generation; the agent answers each with `WriteStatus`. A write with a stale generation, from a connection that is not the owner, or before `ConfirmTransfer`, is `rejected` and no byte reaches the port.
+4. A lease not renewed within `leaseMs` expires; the agent sends `Revoked` and grants the next queued request (priority, then FIFO). The priority never preempts a valid owner.
+5. Bytes received from the port while no controller owns it are counted (and discarded in v1); the next `Granted` reports them in `unownedRxBytes`.
+6. A new agent start produces a new `agentEpoch`; generations restart and leases of a previous epoch are invalid.
+7. `seq` and `offset` are per port and per direction since agent start.
+
+## Security
+
+`Plain` mode carries the `controllerId` from `Hello` without authentication; it is accepted only when listed in the port configuration and must be used only on trusted networks.
+
+`Tls` mode (Mbed TLS 4.1 LTS in PortGate) requires TLS 1.2 or 1.3 (`minimumVersion` may force 1.3) and, by default, a client certificate that chains to `clientCa`. The `controllerId` of `Hello` must equal the certificate subject CN, or the certificate SHA-256 (DER) must equal the `certificateSha256` configured for that controller; otherwise the agent answers `Error` `PORTGATE-IDENTITY-MISMATCH` and closes. A `Tls` endpoint never falls back to plain text, and an agent built without TLS refuses to start such an endpoint.
+
+## COM virtual y soft kill switch por observador (PortGate 0.5, EDC #404)
+
+SerialData conserva exclusivamente los bytes del dispositivo. Capabilities agrega 1 observerSoftKill=true; cada puerto lleva 8 nombre VCOM y 9 guarda ms. Los identificadores 0x27/0x28 del intérprete retirado quedan reservados y no se reutilizan.
+
+| Tipo | Nombre | Dirección | Campos CBOR |
+|---|---|---|---|
+| 0x26 | RetirementNotice | agente → dueño de red | Aviso cooperativo administrativo existente; ignorado por el VCOM. |
+| 0x29 | SoftKillSwitch | observador → agente | 0 requestId, 1 época bytes[16], 2 generación, 3 siguiente secuencia observada, 4 conoce protocolo bool, 5 listo bool, 6 texto exacto no_pending_operations, 7 motivo opcional (hasta 500 bytes) |
+| 0x2A | SoftKillResult | agente → observador | 0 requestId, 1 transferred bool, 2 código, 3 pending/completed; 4 guarda ms en respuesta inicial |
+| 0x2B | CancelSoftKill | observador → agente | 1 requestId del intento a cancelar; sólo puede cancelar su propio intento |
+| 0x2C | PauseVirtualCom | agente → frontend local | 0 token interno único, 1 generación |
+| 0x2D | VirtualComPaused | frontend local → agente | 0 token, 1 generación, 2 estado aplicado bool |
+| 0x2E | ResumeVirtualCom | agente → frontend local | 0 token, 1 generación; cancela una pausa no transferida si la tenencia sigue vigente |
+
+El observador debe estar en cola y leyendo el flujo autorizado de un puerto compartido. No se crea derecho de soft ni se exige el de hard. Época/generación/siguiente secuencia se comparan con el flujo actual; una pérdida de copias desde Observe rechaza la declaración hasta que el observador resincronice su protocolo y renueve Observe. PortState agrega 8 siguiente secuencia como snapshot al suscribirse/renovar o cambiar el semáforo; no anuncia eventos nuevos sólo por cambiar ese contador.
+
+Guarda opcional: configuración de puerto clave 12, 5000 ms predeterminados, cero desactiva la espera. Cualquier RX/TX cancela, sin rearme ni reintento. La admisión se coordina al pausar; la respuesta interna confirma que el frontend aplicó la desconexión antes de transferir a ese solicitante exacto con generación nueva. El legacy nunca recibe controles Link ni debe enviar un acuse de PortGate. El dispositivo físico no se cierra ni recibe avisos/señales sintéticos.
+
+Las respuestas terminales de intentos aceptados se conservan en una caché de hasta 64 entradas por puerto, identificadas por conexión/ID y limitada a la época del agente. Repetir el ID de un intento pendiente no rearma la guarda; repetir uno terminado devuelve su resultado mientras siga en caché. La desconexión del solicitante cancela antes del corte. Un token atrasado del frontend no puede completar otro intento. Timeout técnico del frontend cancela; jamás se convierte en hard.
+
+El frontend sigue el semáforo tras la cesión: al quedar libre solicita otra tenencia si el handle legacy permanece abierto. Una lectura en espera no impide el corte y no se interpreta el protocolo. No hay IOCTL propietario del legacy ni perfiles de finalización en el driver. Firma/instalación y compatibilidad real pendientes en EDC #408; XP no ofrece COM virtual.

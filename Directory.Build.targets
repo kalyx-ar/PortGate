@@ -1,0 +1,6 @@
+<Project>
+  <PropertyGroup Condition="'$(PortGateStrongNameKeyFile)' != ''">
+    <SignAssembly>true</SignAssembly>
+    <AssemblyOriginatorKeyFile>$(PortGateStrongNameKeyFile)</AssemblyOriginatorKeyFile>
+  </PropertyGroup>
+</Project>

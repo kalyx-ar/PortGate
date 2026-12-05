@@ -1,0 +1,5 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <Description>PortGate SDK for opening remote ports, discovery and administration.</Description>
+  </PropertyGroup>
+</Project>

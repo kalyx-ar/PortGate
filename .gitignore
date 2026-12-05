@@ -1,0 +1,14 @@
+/build/
+/artifacts/
+/.vs/
+bin/
+obj/
+TestResults/
+*.user
+*.nupkg
+*.snupkg
+*.snk
+*.pfx
+*.p12
+*.key
+*.pem
