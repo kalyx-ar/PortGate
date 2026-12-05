@@ -52,6 +52,8 @@ public enum LinkType : byte
     PrepareRetirement = 0x4D,
     AdminEvent = 0x4E,
     AdminResult = 0x4F,
+    LatencyProbe = 0x7C,
+    LatencyReply = 0x7D,
     Heartbeat = 0x7E,
     Error = 0x7F,
 }

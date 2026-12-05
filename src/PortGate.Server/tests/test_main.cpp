@@ -98,6 +98,8 @@ std::vector<std::pair<std::string, link::Unit>> vectors() {
         {"serial-data", link::serial_data(1, data)},
         {"write-status", link::control(link::Type::WriteStatus, 1, Value::map({{0, Value::uint(2)}, {1, Value::uint(1)}, {2, Value::uint(1)}, {3, Value::uint(0)}}))},
         {"denied", link::control(link::Type::Denied, 1, Value::map({{0, Value::uint(8)}, {1, Value::text("PORTGATE-QUEUE-FULL")}}))},
+        {"latency-probe", link::control(link::Type::LatencyProbe, 0, Value::map({{0, Value::uint(7)}}))},
+        {"latency-reply", link::control(link::Type::LatencyReply, 0, Value::map({{0, Value::uint(7)}}))},
         {"heartbeat", link::control(link::Type::Heartbeat, 0, Value::map({{0, Value::uint(4294967296ull)}}))},
         {"error-negative", link::control(link::Type::Error, 0, Value::map({{0, Value::text("PORTGATE-X")}, {1, Value::integer(-500)}}))},
     };
@@ -392,6 +394,10 @@ void test_agent_end_to_end() {
     CHECK(hello && link::parse_map(*hello)->get(3)->as_bytes()->size() == 16);
     auto capabilities = a.next(link::Type::Capabilities);
     CHECK(capabilities && link::parse_map(*capabilities)->get(0)->as_array()->size() == 1);
+    CHECK(capabilities && link::parse_map(*capabilities)->get(2)->as_bool());
+    a.send(link::control(link::Type::LatencyProbe, 1, Value::map({{0, Value::uint(9)}})));
+    auto invalid_probe = a.next(link::Type::Error);
+    CHECK(invalid_probe && *link::parse_map(*invalid_probe)->get(0)->as_text() == "PORTGATE-BAD-CHANNEL");
 
     a.send(link::control(link::Type::Acquire, 1, Value::map({{0, Value::uint(1)}, {1, Value::integer(0)}, {2, Value::uint(0)}})));
     auto granted = a.next(link::Type::Granted);
@@ -439,6 +445,10 @@ void test_agent_end_to_end() {
 
     // A second controller queues; when the owner disconnects it gets a new generation and the old one is useless.
     Client b = connect("server-b");
+    b.send(link::control(link::Type::LatencyProbe, 0, Value::map({{0, Value::uint(10)}})));
+    auto latency = b.next(link::Type::LatencyReply);
+    CHECK(latency && latency->channel == 0 && link::parse_map(*latency)->get(0)->as_uint() == 10);
+    CHECK(agent.status()[0].owner == "server-a" && !instrument.socket.wait_readable(20));
     b.send(link::control(link::Type::Acquire, 1, Value::map({{0, Value::uint(9)}, {1, Value::integer(0)}, {2, Value::uint(0)}})));
     CHECK(b.next(link::Type::Queued).has_value());
     a.socket.shutdown();

@@ -24,7 +24,7 @@ CBOR (RFC 8949) with deterministic encoding: definite lengths, shortest integer 
 | Type | Name | Direction | Map |
 |---|---|---|---|
 | 0x01 | Hello | both | 0 version uint, 1 role tstr (`agent`/`controller`), 2 id tstr, 3 agentEpoch bstr(16) (agent), 4 platform tstr, 5 maxUnitBytes uint |
-| 0x02 | Capabilities | agent → host | 0 ports: array of {0 portId tstr, 1 instrumentId tstr, 2 ownership uint (0 none, 1 advisory, 2 enforced), 3 traceCapture uint (0 none, 1 ram, 2 durable), 4 serialSignals bool, 5 maxRecordBytes uint, 6 queuedAcquisition bool, 7 device map in force (spec/admin-v1.md § Configuration map), so a controller can compare serial settings} |
+| 0x02 | Capabilities | agent → host | 0 ports: array of {0 portId tstr, 1 instrumentId tstr, 2 ownership uint (0 none, 1 advisory, 2 enforced), 3 traceCapture uint (0 none, 1 ram, 2 durable), 4 serialSignals bool, 5 maxRecordBytes uint, 6 queuedAcquisition bool, 7 device map in force (spec/admin-v1.md § Configuration map), so a controller can compare serial settings}, 1 observerSoftKill bool, 2 latencyProbe bool (optional) |
 | 0x10 | Acquire | host → agent | 0 requestId uint, 1 priority int, 2 deadlineMs uint |
 | 0x11 | Queued | agent → host | 0 requestId uint, 1 position uint |
 | 0x12 | Granted | agent → host | 0 requestId uint, 1 generation uint, 2 transferId bstr(16), 3 leaseMs uint, 4 pendingTxBytes uint, 5 uncertainTx bool, 6 unownedRxBytes uint |
@@ -38,6 +38,8 @@ CBOR (RFC 8949) with deterministic encoding: definite lengths, shortest integer 
 | 0x22 | PortEvent | agent → host | 0 kind uint (0 opened, 1 closed, 2 faulted, 3 overflow, 4 discontinuity), 1 code tstr, 2 detail tstr |
 | 0x24 | ObservedData | agent → observer | binary, not CBOR: seq u64, offset u64, generation u32, direction u8 (0 instrument → host, 1 host → instrument), then raw bytes (shared ports only; a jump in seq means discarded copies) |
 | 0x25 | PortState | agent → observer | see spec/admin-v1.md § Semaphore extensions |
+| 0x7C | LatencyProbe | host → agent | 0 requestId uint, nonzero |
+| 0x7D | LatencyReply | agent → host | 0 requestId uint, echoed from LatencyProbe |
 | 0x7E | Heartbeat | both | 0 monotonicMs uint |
 | 0x7F | Error | both | 0 code tstr, 1 requestId uint, 2 detail tstr |
 
@@ -52,6 +54,12 @@ Observers enable themselves with `Observe`/`ObserveResult` (0x30/0x31, spec/admi
 5. Bytes received from the port while no controller owns it are counted (and discarded in v1); the next `Granted` reports them in `unownedRxBytes`.
 6. A new agent start produces a new `agentEpoch`; generations restart and leases of a previous epoch are invalid.
 7. `seq` and `offset` are per port and per direction since agent start.
+
+## Link latency
+
+When Capabilities field 2 is true, a controller may send LatencyProbe on network control channel 0 after its Hello meets the agent's normal authorization checks. The agent echoes the request ID once in LatencyReply on channel 0. The probe leaves port ownership and device I/O untouched. A missing capability means the agent does not support the probe. Heartbeat retains its existing behavior.
+
+The controller measures round-trip time with its own monotonic clock and matches replies by ID. TCP connection and TLS setup occur before sampling. A timed-out request stays timed out if its reply arrives during a later sample.
 
 ## Security
 

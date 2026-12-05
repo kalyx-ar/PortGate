@@ -444,7 +444,8 @@ void Agent::handle(const std::shared_ptr<Connection>& connection, const link::Un
                            unit.type == link::Type::Release || unit.type == link::Type::ConfirmTransfer || unit.type == link::Type::RequestHandover ||
                            unit.type == link::Type::HandoverAnswer || unit.type == link::Type::KillSwitch || unit.type == link::Type::Contest || unit.type == link::Type::Observe ||
                            unit.type == link::Type::Heartbeat || unit.type == link::Type::Error || unit.type == link::Type::SoftKillSwitch ||
-                           unit.type == link::Type::CancelSoftKill || unit.type == link::Type::VirtualComPaused;
+                           unit.type == link::Type::CancelSoftKill || unit.type == link::Type::VirtualComPaused ||
+                           unit.type == link::Type::LatencyProbe;
         if (known || (unit.flags & link::kFlagCritical) != 0) {
             send_error(connection, "PORTGATE-BAD-PAYLOAD", 0, "unit " + std::to_string(static_cast<int>(unit.type)) + " without a valid CBOR map");
             if ((unit.flags & link::kFlagCritical) != 0) connection->alive = false;
@@ -487,8 +488,21 @@ void Agent::handle(const std::shared_ptr<Connection>& connection, const link::Un
         return;
     }
 
-    Port* port = port_for(unit.channel);
     const std::uint64_t request_id = uint_or(*map, 0, 0);
+    if (unit.type == link::Type::LatencyProbe) {
+        if (unit.channel != 0 || connection->local_port) {
+            send_error(connection, "PORTGATE-BAD-CHANNEL", request_id, "latency probe requires network control channel 0");
+            return;
+        }
+        if (request_id == 0) {
+            send_error(connection, "PORTGATE-BAD-PAYLOAD", 0, "latency probe requires a nonzero request id");
+            return;
+        }
+        send(connection, link::control(link::Type::LatencyReply, 0, Value::map({{0, Value::uint(request_id)}})));
+        return;
+    }
+
+    Port* port = port_for(unit.channel);
     if (!port) {
         send_error(connection, "PORTGATE-BAD-CHANNEL", request_id, "unknown port index " + std::to_string(unit.channel));
         return;
@@ -1174,7 +1188,9 @@ void Agent::send_hello(const std::shared_ptr<Connection>& connection) {
                                     {7, encode_device(device)}, {8, Value::text(port->config.virtual_com)}, {9, Value::uint(port->config.virtual_com_guard_ms)}}));
     }
     lock.unlock();
-    send(connection, link::control(link::Type::Capabilities, 0, Value::map({{0, Value::array(std::move(ports))},{1,Value::boolean(true)}})));
+    send(connection, link::control(link::Type::Capabilities, 0, Value::map({{0, Value::array(std::move(ports))},
+                                             {1, Value::boolean(true)},
+                                             {2, Value::boolean(!connection->local_port)}})));
 }
 
 Agent::Port* Agent::port_for(std::uint16_t channel) {

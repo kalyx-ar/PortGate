@@ -1,3 +1,6 @@
 <Solution>
+  <Folder Name="/tests/">
+    <Project Path="tests/PortGate.Client.Tests/PortGate.Client.Tests.csproj" />
+  </Folder>
   <Project Path="src/PortGate.Client/PortGate.Client.csproj" />
 </Solution>

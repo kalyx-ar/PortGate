@@ -24,3 +24,24 @@ Con .NET 10:
 Para firmar el ensamblado con Strong Name, pasar la ruta de la clave de la distribución con -p:PortGateStrongNameKeyFile=<ruta>. El repositorio no contiene claves de firma.
 
 La extracción conserva el historial del agente nativo. El servidor conserva su versión 0.5.0 y el SDK independiente comienza en 0.7.0-preview.1. El protocolo de comunicación continúa en Link v1 y Admin v1.
+
+## Prueba de latencia de Link
+
+El SDK puede medir la ida y vuelta entre un controlador y el agente antes de solicitar un puerto. Usa el endpoint Link del agente y su configuración TCP/TLS, incluso mientras otro controlador tiene el puerto.
+
+```csharp
+using PortGate.Client;
+
+var agent = new PortGateEndpoint("127.0.0.1", 28241);
+var report = await PortGateLatency.MeasureAsync(agent, "controller-id", PortGateLatencyMode.Quick);
+Console.WriteLine($"p50={report.Median?.TotalMilliseconds} ms, p95={report.P95?.TotalMilliseconds} ms");
+Console.WriteLine($"Sin respuesta: {report.TimedOut}/{report.RoundTrips.Count}");
+```
+
+- Quick hace 3 solicitudes consecutivas, con 500 ms de espera por respuesta.
+- Extended hace 40 solicitudes, con una pausa de 250 ms entre muestras y hasta 2 segundos de espera por respuesta. En un enlace sano dura aproximadamente 10 segundos.
+- La sobrecarga por cantidad de muestras permite personalizar la espera y la pausa entre intentos.
+
+Usá el host y puerto Link de la instalación. Si el agente usa TLS, completá PortGateEndpoint.Tls con la validación y el certificado de cliente correspondientes. Cada intento registra un RTT o un tiempo agotado. Los percentiles usan sólo las respuestas recibidas. Un agente anterior que no anuncia la capacidad devuelve PORTGATE-LATENCY-UNSUPPORTED en el SDK.
+
+El RTT de Link cubre la conexión con el agente. Para decidir si una operación de instrumento es viable, el anfitrión puede contrastar esta medición y la cantidad de tiempos agotados con el presupuesto del perfil. La comprobación con interpretación usa una consulta segura documentada para ese instrumento y mide hasta su respuesta válida. Los perfiles de sólo recepción requieren observar su tráfico o usar un simulador para esa segunda comprobación.
