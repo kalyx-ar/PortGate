@@ -11,15 +11,17 @@ PortGate abre puertos serie y TCP en un agente y los pone a disposición de cont
 
 Con CMake y un compilador C++17, desde la raíz:
 
-    cmake -S . -B build/win-x64
-    cmake --build build/win-x64 --config Release
-    ctest --test-dir build/win-x64 -C Release --output-on-failure
+    cmake -S . -B .build/native/win-x64
+    cmake --build .build/native/win-x64 --config Release
+    ctest --test-dir .build/native/win-x64 -C Release --output-on-failure
 
-El agente para Windows con generador multiproyecto queda en build/win-x64/src/PortGate.Server/Release/portgate.exe. El TLS nativo usa Mbed TLS 4.1.1, con SHA-256 fijado en la configuración de CMake.
+El agente para Windows con generador multiproyecto queda en .build/native/win-x64/src/PortGate.Server/Release/portgate.exe. El TLS nativo usa Mbed TLS 4.1.1, con SHA-256 fijado en la configuración de CMake.
 
 Con .NET 10:
 
     dotnet build PortGate.slnx -c Release
+
+Todo lo compilado queda bajo .build/: bin/ y obj/ por proyecto, package/ para los paquetes y native/ para el agente. Quien aloja PortGate puede mover esa raíz con -p:PortGateBuildRoot=<ruta>.
 
 Para firmar el ensamblado con Strong Name, pasar la ruta de la clave de la distribución con -p:PortGateStrongNameKeyFile=<ruta>. El repositorio no contiene claves de firma.
 
