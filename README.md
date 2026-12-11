@@ -27,6 +27,14 @@ Para firmar el ensamblado con Strong Name, pasar la ruta de la clave de la distr
 
 La extracción conserva el historial del agente nativo. El servidor conserva su versión 0.5.0 y el SDK independiente comienza en 0.7.0-preview.1. El protocolo de comunicación continúa en Link v1 y Admin v1.
 
+## Capa postcuántica de Link
+
+Sobre TLS, el agente y el SDK agregan una capa interna ML-KEM-768 (mlkem-native v2.1.0, fijado por commit en CMake). El agente la anuncia en el campo 6 del Hello; el controlador envía PqOffer antes de su Hello y, desde PqAccept, cada unidad viaja cifrada con AES-256-GCM bajo claves derivadas del secreto ML-KEM. Así el canal combina el intercambio clásico de TLS con uno postcuántico.
+
+En el SDK, PortGateOptions.PostQuantum vale Prefer (usa la capa si el agente la anuncia), Require (rechaza agentes sin capa) u Off. PortGateChannel.Protection informa Plain, Classic o Hybrid. La compilación nativa se controla con -DPORTGATE_ENABLE_PQ=ON|OFF y se desactiva sin TLS o en el perfil XP. Los detalles del protocolo están en spec/link-v1.md y los vectores en conformance/link-v1/pq-vectors.txt.
+
+Pendiente: las conexiones iniciadas por el agente y el endpoint Admin siguen sólo con TLS.
+
 ## Prueba de latencia de Link
 
 El SDK puede medir la ida y vuelta entre un controlador y el agente antes de solicitar un puerto. Usa el endpoint Link del agente y su configuración TCP/TLS, incluso mientras otro controlador tiene el puerto.

@@ -81,7 +81,7 @@ portgate::Logger file_logger(const std::string& directory, bool quiet) {
     };
 }
 
-std::string environment(const char* name, const std::string& fallback) {
+[[maybe_unused]] std::string environment(const char* name, const std::string& fallback) {
 #ifdef _WIN32
     char* value = nullptr;
     std::size_t length = 0;

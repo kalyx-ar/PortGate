@@ -6,6 +6,8 @@ public enum LinkType : byte
 {
     Hello = 0x01,
     Capabilities = 0x02,
+    PqOffer = 0x08,
+    PqAccept = 0x09,
     Acquire = 0x10,
     Queued = 0x11,
     Granted = 0x12,
@@ -158,5 +160,13 @@ public sealed class LinkDecoder(int maxUnitBytes = 64 * 1024)
         }
         _buffer.RemoveRange(0, position);
         return LinkDecodeError.None;
+    }
+
+    /// <summary>The bytes read past the last complete unit, handed over when the connection switches to the post-quantum layer (EDC #712).</summary>
+    internal byte[] TakeBuffered()
+    {
+        var rest = _buffer.ToArray();
+        _buffer.Clear();
+        return rest;
     }
 }

@@ -11,6 +11,8 @@ option(PORTGATE_BUILD_TESTS "Build the native unit and integration tests" ON)
 option(PORTGATE_ENABLE_TLS "Build the TLS transport with Mbed TLS" ON)
 option(PORTGATE_WINDOWS_XP "Target Windows XP (v141_xp toolset): own entropy source instead of BCryptGenRandom" OFF)
 set(PORTGATE_MBEDTLS_SOURCE_DIR "" CACHE PATH "Local Mbed TLS 4.1.1 source tree (offline builds); downloaded and verified when empty")
+option(PORTGATE_ENABLE_PQ "Build the post-quantum layer of Link (ML-KEM-768 with mlkem-native); needs TLS" ON)
+set(PORTGATE_MLKEM_SOURCE_DIR "" CACHE PATH "Local mlkem-native v2.1.0 source tree (offline builds); fetched at its pinned commit when empty")
 
 if(PORTGATE_ENABLE_TLS)
     # Mbed TLS 4.1 LTS (Apache-2.0), maintained until at least March 2029. Pinned to the release archive and its SHA-256
@@ -36,6 +38,29 @@ if(PORTGATE_ENABLE_TLS)
     FetchContent_MakeAvailable(mbedtls)
 endif()
 
+# mlkem-native v2.1.0 (PQ Code Package, Apache-2.0 OR ISC OR MIT; CBMC and HOL Light proofs), decided by the user on 2026-12-11
+# (EDC #712, PortGate #3). Pinned to the commit of the v2.1.0 tag: git verifies it. Only ML-KEM-768, portable C.
+if(PORTGATE_ENABLE_PQ AND (NOT PORTGATE_ENABLE_TLS OR PORTGATE_WINDOWS_XP))
+    message(STATUS "PortGate: post-quantum layer off (needs TLS; not built for Windows XP)")
+    set(PORTGATE_ENABLE_PQ OFF)
+endif()
+if(PORTGATE_ENABLE_PQ)
+    if(PORTGATE_MLKEM_SOURCE_DIR)
+        set(FETCHCONTENT_SOURCE_DIR_MLKEM_NATIVE "${PORTGATE_MLKEM_SOURCE_DIR}")
+    endif()
+    FetchContent_Declare(mlkem_native
+        GIT_REPOSITORY https://github.com/pq-code-package/mlkem-native.git
+        GIT_TAG 4d69d6b0358e678e3a694ea1bb8404a41770f68e
+        GIT_SHALLOW FALSE)
+    # mlkem-native has no CMake project: MakeAvailable only fetches it; the library is declared here.
+    FetchContent_MakeAvailable(mlkem_native)
+    add_library(portgate_mlkem STATIC "${mlkem_native_SOURCE_DIR}/mlkem/mlkem_native.c" pq/portgate_mlkem_random.c)
+    target_link_libraries(portgate_mlkem PUBLIC tfpsacrypto)
+    target_compile_definitions(portgate_mlkem PUBLIC MLK_CONFIG_FILE="portgate_mlkem_config.h")
+    target_include_directories(portgate_mlkem PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/pq" "${mlkem_native_SOURCE_DIR}/mlkem")
+    set_target_properties(portgate_mlkem PROPERTIES C_STANDARD 99 C_STANDARD_REQUIRED ON POSITION_INDEPENDENT_CODE ON)
+endif()
+
 add_library(portgate_core STATIC
     core/src/cbor.cpp
     core/src/link.cpp
@@ -49,6 +74,7 @@ add_library(portgate_core STATIC
     platform/common/files.cpp
     core/src/agent.cpp
     core/src/soft_takeover.cpp
+    core/src/pq_transport.cpp
     platform/common/net.cpp
     platform/common/tcp_device.cpp
     platform/common/test_serial.cpp)
@@ -59,8 +85,14 @@ if(PORTGATE_ENABLE_TLS)
         target_sources(portgate_core PRIVATE tls/src/entropy_win32_xp.c)
     endif()
     target_link_libraries(portgate_core PUBLIC mbedtls mbedx509 tfpsacrypto)
+    if(PORTGATE_ENABLE_PQ)
+        target_sources(portgate_core PRIVATE tls/src/pq_layer.cpp)
+        target_link_libraries(portgate_core PUBLIC portgate_mlkem)
+    else()
+        target_sources(portgate_core PRIVATE tls/src/pq_disabled.cpp)
+    endif()
 else()
-    target_sources(portgate_core PRIVATE tls/src/tls_disabled.cpp)
+    target_sources(portgate_core PRIVATE tls/src/tls_disabled.cpp tls/src/pq_disabled.cpp)
 endif()
 
 if(WIN32)
@@ -104,7 +136,8 @@ if(PORTGATE_BUILD_TESTS)
     enable_testing()
     add_executable(portgate-tests tests/test_main.cpp)
     target_link_libraries(portgate-tests PRIVATE portgate_core)
-    target_compile_definitions(portgate-tests PRIVATE PORTGATE_VECTORS="${CMAKE_CURRENT_SOURCE_DIR}/../../conformance/link-v1/vectors.txt")
+    target_compile_definitions(portgate-tests PRIVATE PORTGATE_VECTORS="${CMAKE_CURRENT_SOURCE_DIR}/../../conformance/link-v1/vectors.txt"
+        PORTGATE_PQ_VECTORS="${CMAKE_CURRENT_SOURCE_DIR}/../../conformance/link-v1/pq-vectors.txt")
     add_test(NAME portgate-tests COMMAND portgate-tests)
     add_executable(portgate-vcom-tests tests/virtual_com_tests.cpp)
     target_link_libraries(portgate-vcom-tests PRIVATE portgate_core)

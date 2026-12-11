@@ -19,6 +19,7 @@
 #include "portgate/capture.hpp"
 #include "portgate/config.hpp"
 #include "portgate/link.hpp"
+#include "portgate/pq.hpp"
 #include "portgate/state.hpp"
 #include "portgate/supervisor.hpp"
 #include "portgate/transport.hpp"
@@ -1439,6 +1440,217 @@ void test_soft_takeover() {
 }
 }
 
+
+// EDC #712, PortGate #3: the post-quantum layer of Link. A controller over a Transport that may seal its units (direction 0)
+// and open the agent's (direction 1), as the .NET SDK does.
+struct LayeredClient {
+    std::unique_ptr<Transport> transport;
+    link::Decoder decoder;
+    std::vector<link::Unit> pending;
+    bool sealed = false;
+    pq::Keys keys;
+    std::uint64_t sent = 0, received = 0;
+    std::vector<std::uint8_t> wire;
+
+    bool send(const link::Unit& unit) {
+        const auto bytes = link::encode(unit);
+        if (!sealed) return transport->send_all(bytes.data(), bytes.size());
+        std::vector<std::uint8_t> record;
+        std::string error;
+        return pq::seal_record(keys.controller_to_agent, 0, sent++, bytes.data(), bytes.size(), record, error) &&
+               transport->send_all(record.data(), record.size());
+    }
+
+    bool feed(const std::uint8_t* data, std::size_t size) {
+        if (!sealed) return decoder.feed(data, size, pending) == link::DecodeError::None;
+        wire.insert(wire.end(), data, data + size);
+        while (wire.size() >= 4) {
+            const std::uint32_t length = static_cast<std::uint32_t>(wire[0]) << 24 | static_cast<std::uint32_t>(wire[1]) << 16 |
+                                         static_cast<std::uint32_t>(wire[2]) << 8 | wire[3];
+            if (wire.size() < 4u + length) break;
+            std::vector<std::uint8_t> plain;
+            std::string error;
+            if (!pq::open_record(keys.agent_to_controller, 1, received++, length, wire.data() + 4, plain, error)) return false;
+            wire.erase(wire.begin(), wire.begin() + 4 + length);
+            if (decoder.feed(plain.data(), plain.size(), pending) != link::DecodeError::None) return false;
+        }
+        return true;
+    }
+
+    std::optional<link::Unit> next(link::Type type, int timeout_ms = 3000) {
+        const auto deadline = platform::monotonic_ms() + static_cast<std::uint64_t>(timeout_ms);
+        while (platform::monotonic_ms() < deadline) {
+            for (auto it = pending.begin(); it != pending.end(); ++it) {
+                if (it->type == type) {
+                    auto unit = std::move(*it);
+                    pending.erase(it);
+                    return unit;
+                }
+            }
+            std::uint8_t buffer[4096];
+            const int n = transport->receive(buffer, sizeof(buffer), 100);
+            if (n == -2) continue;
+            if (n <= 0 || !feed(buffer, static_cast<std::size_t>(n))) return std::nullopt;
+        }
+        return std::nullopt;
+    }
+};
+
+std::vector<std::uint8_t> filled(std::size_t size, std::uint8_t value) { return std::vector<std::uint8_t>(size, value); }
+
+void test_post_quantum_layer() {
+    std::string error;
+    CHECK(pq::available());
+    // ML-KEM-768 round trip: both ends derive the same two keys, distinct per direction.
+    std::vector<std::uint8_t> ek, dk, ct, epoch = filled(16, 0xAA);
+    pq::Keys agent_keys, controller_keys;
+    CHECK(pq::generate(ek, dk, error) && ek.size() == pq::kEncapsulationKeyBytes);
+    CHECK(pq::encapsulate(epoch, ek, ct, agent_keys, error) && ct.size() == pq::kCiphertextBytes);
+    CHECK(pq::decapsulate(epoch, ek, dk, ct, controller_keys, error));
+    CHECK(agent_keys.controller_to_agent == controller_keys.controller_to_agent && agent_keys.agent_to_controller == controller_keys.agent_to_controller);
+    CHECK(agent_keys.controller_to_agent != agent_keys.agent_to_controller);
+    // Another agent start (epoch) gives other keys; a malformed key is refused.
+    pq::Keys other;
+    CHECK(pq::decapsulate(filled(16, 0xBB), ek, dk, ct, other, error) && other.controller_to_agent != controller_keys.controller_to_agent);
+    std::vector<std::uint8_t> bad_ek = filled(pq::kEncapsulationKeyBytes, 0xFF), ignored;
+    CHECK(!pq::encapsulate(epoch, bad_ek, ignored, other, error));
+    CHECK(!pq::encapsulate(epoch, filled(10, 1), ignored, other, error));
+
+    // Records: round trip, and any change of the body, the sequence, the direction or the length is refused.
+    const std::string text = "PortGate";
+    std::vector<std::uint8_t> record, plain;
+    CHECK(pq::seal_record(agent_keys.agent_to_controller, 1, 7, reinterpret_cast<const std::uint8_t*>(text.data()), text.size(), record, error));
+    CHECK(record.size() == 4 + text.size() + pq::kTagBytes);
+    const auto length = static_cast<std::uint32_t>(record.size() - 4);
+    CHECK(pq::open_record(agent_keys.agent_to_controller, 1, 7, length, record.data() + 4, plain, error) && std::string(plain.begin(), plain.end()) == text);
+    CHECK(!pq::open_record(agent_keys.agent_to_controller, 1, 8, length, record.data() + 4, plain, error));
+    CHECK(!pq::open_record(agent_keys.agent_to_controller, 0, 7, length, record.data() + 4, plain, error));
+    CHECK(!pq::open_record(agent_keys.controller_to_agent, 1, 7, length, record.data() + 4, plain, error));
+    auto tampered = record;
+    tampered[5] ^= 1;
+    CHECK(!pq::open_record(agent_keys.agent_to_controller, 1, 7, length, tampered.data() + 4, plain, error));
+    CHECK(!pq::seal_record(agent_keys.agent_to_controller, 1, 0, nullptr, 0, record, error));
+    std::vector<std::uint8_t> large(pq::kMaxRecordPlain + 1, 0);
+    CHECK(!pq::seal_record(agent_keys.agent_to_controller, 1, 0, large.data(), large.size(), record, error));
+
+    // Shared vectors with the .NET SDK (conformance/link-v1/pq-vectors.txt).
+    {
+        std::vector<std::uint8_t> secret(32);
+        for (std::size_t i = 0; i < secret.size(); ++i) secret[i] = static_cast<std::uint8_t>(i);
+        pq::Keys fixed;
+        CHECK(pq::derive(secret.data(), filled(16, 0xAA), filled(pq::kEncapsulationKeyBytes, 0x01), filled(pq::kCiphertextBytes, 0x02), fixed, error));
+        std::vector<std::uint8_t> fixed_record;
+        CHECK(pq::seal_record(fixed.controller_to_agent, 0, 1, reinterpret_cast<const std::uint8_t*>(text.data()), text.size(), fixed_record, error));
+        const std::map<std::string, std::string> mine{
+            {"pq-key-controller-to-agent", hex(std::vector<std::uint8_t>(fixed.controller_to_agent.begin(), fixed.controller_to_agent.end()))},
+            {"pq-key-agent-to-controller", hex(std::vector<std::uint8_t>(fixed.agent_to_controller.begin(), fixed.agent_to_controller.end()))},
+            {"pq-record-controller-seq1-PortGate", hex(fixed_record)}};
+        std::ifstream file(PORTGATE_PQ_VECTORS);
+        CHECK(static_cast<bool>(file));
+        std::map<std::string, std::string> expected;
+        std::string line;
+        while (std::getline(file, line)) {
+            if (line.empty() || line[0] == '#') continue;
+            const auto space = line.find(' ');
+            if (space != std::string::npos) expected[line.substr(0, space)] = line.substr(space + 1);
+        }
+        for (const auto& [name, value] : mine) {
+            if (expected[name] != value) {
+                std::cerr << "pq vector " << name << " differs: " << value << "\n";
+                CHECK(false);
+            }
+        }
+    }
+
+    // End to end: an agent over TLS offers the layer; a controller that asks for it works sealed, one that does not stays classical.
+    CHECK(platform::network_startup(error));
+    FakeInstrument instrument;
+    CHECK(instrument.start(error));
+    AgentConfig config;
+    config.agent_id = "pq-agent";
+    config.listen_host = "127.0.0.1";
+    config.listen_port = 0;
+    config.tls = TlsMode::Tls;
+    config.tls_settings.require_client_certificate = false;
+    PortConfig port;
+    port.port_id = "p1";
+    port.instrument_id = "i1";
+    port.device.kind = DeviceConfig::Kind::Tcp;
+    port.device.host = "127.0.0.1";
+    port.device.port = instrument.listener.port();
+    port.controllers = {{"server-a", 10}, {"server-b", 20}};
+    config.ports.push_back(port);
+    TlsMaterial agent_material, controller_material;
+    CHECK(tls::generate_self_signed("pq-agent", agent_material, error));
+    CHECK(tls::generate_self_signed("server-a", controller_material, error));
+    Agent agent(config, [](LogLevel, const std::string&) {}, agent_material);
+    CHECK(agent.start(error));
+    std::atomic<bool> stop{false};
+    std::thread housekeeping([&] { agent.run(stop); });
+    CHECK(instrument.accept(3000));
+    auto open = [&]() {
+        LayeredClient client;
+        auto socket = platform::Socket::connect("127.0.0.1", agent.listen_port(), 3000, error);
+        if (socket) client.transport = tls::connect_client(std::move(*socket), "127.0.0.1", controller_material, tls::certificate_sha256(agent_material.certificate_pem), 3000, error);
+        return client;
+    };
+
+    LayeredClient a = open();
+    CHECK(a.transport != nullptr);
+    if (a.transport) {
+        auto hello = a.next(link::Type::Hello);
+        CHECK(hello && link::parse_map(*hello)->get(6) && *link::parse_map(*hello)->get(6)->as_uint() == pq::kSuiteMlKem768);
+        CHECK(a.next(link::Type::Capabilities).has_value());
+        std::vector<std::uint8_t> controller_ek, controller_dk;
+        CHECK(pq::generate(controller_ek, controller_dk, error));
+        a.send(link::control(link::Type::PqOffer, 0, Value::map({{0, Value::uint(pq::kSuiteMlKem768)}, {1, Value::bytes(controller_ek)}})));
+        auto accepted = a.next(link::Type::PqAccept);
+        CHECK(accepted.has_value());
+        if (accepted) {
+            const auto agent_epoch = *link::parse_map(*hello)->get(3)->as_bytes();
+            CHECK(pq::decapsulate(agent_epoch, controller_ek, controller_dk, *link::parse_map(*accepted)->get(1)->as_bytes(), a.keys, error));
+            a.sealed = true;
+            a.send(link::control(link::Type::Hello, 0, Value::map({{0, Value::uint(1)}, {1, Value::text("controller")}, {2, Value::text("server-a")}})));
+            a.send(link::control(link::Type::Acquire, 1, Value::map({{0, Value::uint(1)}, {1, Value::integer(0)}, {2, Value::uint(0)}})));
+            auto granted = a.next(link::Type::Granted);
+            CHECK(granted.has_value() && a.received > 0 && a.sent == 2);
+            // A second offer on a sealed connection is refused and closes it.
+            a.send(link::control(link::Type::PqOffer, 0, Value::map({{0, Value::uint(pq::kSuiteMlKem768)}, {1, Value::bytes(controller_ek)}})));
+            auto late = a.next(link::Type::Error);
+            CHECK(late && *link::parse_map(*late)->get(0)->as_text() == "PORTGATE-PQ-LATE");
+        }
+    }
+
+    // A classical controller (an earlier SDK) ignores field 6 and keeps working on the same agent.
+    LayeredClient b = open();
+    CHECK(b.transport != nullptr);
+    if (b.transport) {
+        b.send(link::control(link::Type::Hello, 0, Value::map({{0, Value::uint(1)}, {1, Value::text("controller")}, {2, Value::text("server-b")}})));
+        CHECK(b.next(link::Type::Hello).has_value() && b.next(link::Type::Capabilities).has_value());
+        b.send(link::control(link::Type::LatencyProbe, 0, Value::map({{0, Value::uint(5)}})));
+        CHECK(b.next(link::Type::LatencyReply).has_value());
+        // An offer after Hello is too late.
+        std::vector<std::uint8_t> ek2, dk2;
+        CHECK(pq::generate(ek2, dk2, error));
+        b.send(link::control(link::Type::PqOffer, 0, Value::map({{0, Value::uint(pq::kSuiteMlKem768)}, {1, Value::bytes(ek2)}})));
+        auto late = b.next(link::Type::Error);
+        CHECK(late && *link::parse_map(*late)->get(0)->as_text() == "PORTGATE-PQ-LATE");
+    }
+
+    // A malformed key is refused before anything is sealed.
+    LayeredClient c = open();
+    if (c.transport) {
+        CHECK(c.next(link::Type::Hello).has_value());
+        c.send(link::control(link::Type::PqOffer, 0, Value::map({{0, Value::uint(pq::kSuiteMlKem768)}, {1, Value::bytes(filled(12, 1))}})));
+        auto refused = c.next(link::Type::Error);
+        CHECK(refused && *link::parse_map(*refused)->get(0)->as_text() == "PORTGATE-PQ-BAD-OFFER");
+    }
+
+    stop = true;
+    housekeeping.join();
+    agent.shutdown();
+    platform::network_cleanup();
+}
 int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "--emit-vectors") {
         std::cout << "# PortGate Link v1 conformance vectors: <name> <hex of the complete unit>\n";
@@ -1466,6 +1678,7 @@ int main(int argc, char** argv) {
     test_observers_and_capture_tap(false);
     test_observers_and_capture_tap(true);
     test_soft_takeover();
+    test_post_quantum_layer();
     std::cout << g_checks << " checks, " << g_failures << " failures\n";
     return g_failures == 0 ? 0 : 1;
 }

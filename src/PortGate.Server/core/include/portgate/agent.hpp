@@ -18,6 +18,7 @@
 #include "portgate/events.hpp"
 #include "portgate/link.hpp"
 #include "portgate/platform.hpp"
+#include "portgate/pq.hpp"
 #include "portgate/state.hpp"
 #include "portgate/transport.hpp"
 #include "portgate/virtual_com.hpp"
@@ -100,6 +101,9 @@ private:
         std::string local_controller;
         std::atomic<bool> alive{true};
         std::atomic<std::uint64_t> last_rx_ms{0};
+        // EDC #712: the post-quantum layer over the TLS transport (null without it), owned by `transport`.
+        pq::LayeredTransport* pq = nullptr;
+        bool pq_offered = false;
     };
 
     struct Handover {
@@ -161,6 +165,7 @@ private:
     void connection_loop(std::shared_ptr<Connection> connection, link::Decoder decoder, std::vector<link::Unit> pending);
     void port_loop(Port& port);
     void handle(const std::shared_ptr<Connection>& connection, const link::Unit& unit);
+    void accept_post_quantum(const std::shared_ptr<Connection>& connection, const link::Unit& unit, const cbor::Value& map);
     void handle_serial_data(const std::shared_ptr<Connection>& connection, Port& port, const link::Unit& unit);
     void soft_kill(const std::shared_ptr<Connection>& connection, Port& port, const cbor::Value& map, std::uint64_t now);
     void finish_soft(Port& port, bool transferred, const std::string& code);

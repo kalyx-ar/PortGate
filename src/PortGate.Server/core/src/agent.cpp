@@ -320,6 +320,12 @@ void Agent::serve(platform::Socket socket) {
             log(LogLevel::Warning, "TLS connection from " + peer + " rejected: " + error);
             return;
         }
+        // EDC #712: the post-quantum layer, offered in Hello and used when the controller asks for it (PqOffer).
+        if (pq::available()) {
+            auto layered = std::make_unique<pq::LayeredTransport>(std::move(connection->transport));
+            connection->pq = layered.get();
+            connection->transport = std::move(layered);
+        }
     } else {
         connection->transport = std::make_unique<PlainTransport>(std::move(socket));
     }
@@ -445,7 +451,7 @@ void Agent::handle(const std::shared_ptr<Connection>& connection, const link::Un
                            unit.type == link::Type::HandoverAnswer || unit.type == link::Type::KillSwitch || unit.type == link::Type::Contest || unit.type == link::Type::Observe ||
                            unit.type == link::Type::Heartbeat || unit.type == link::Type::Error || unit.type == link::Type::SoftKillSwitch ||
                            unit.type == link::Type::CancelSoftKill || unit.type == link::Type::VirtualComPaused ||
-                           unit.type == link::Type::LatencyProbe;
+                           unit.type == link::Type::LatencyProbe || unit.type == link::Type::PqOffer;
         if (known || (unit.flags & link::kFlagCritical) != 0) {
             send_error(connection, "PORTGATE-BAD-PAYLOAD", 0, "unit " + std::to_string(static_cast<int>(unit.type)) + " without a valid CBOR map");
             if ((unit.flags & link::kFlagCritical) != 0) connection->alive = false;
@@ -453,6 +459,10 @@ void Agent::handle(const std::shared_ptr<Connection>& connection, const link::Un
         return;
     }
 
+    if (unit.type == link::Type::PqOffer) {
+        accept_post_quantum(connection, unit, *map);
+        return;
+    }
     if (unit.type == link::Type::Hello) {
         const Value* id = map->get(2);
         const std::string* text = id ? id->as_text() : nullptr;
@@ -564,6 +574,32 @@ void Agent::handle(const std::shared_ptr<Connection>& connection, const link::Un
         dispatch(*port, events);
     }
     for (auto& victim : to_drop) drop(victim, "kill switch contested");
+}
+
+void Agent::accept_post_quantum(const std::shared_ptr<Connection>& connection, const link::Unit& unit, const Value& map) {
+    // EDC #712: once per connection, on control channel 0, before the controller's Hello, and only where it was offered.
+    auto refuse = [&](const std::string& code, const std::string& detail) {
+        log(LogLevel::Warning, "connection " + std::to_string(connection->id) + " post-quantum layer refused: " + detail);
+        send_error(connection, code, 0, detail);
+        connection->alive = false;
+    };
+    if (!connection->pq) return refuse("PORTGATE-PQ-UNAVAILABLE", "this connection has no post-quantum layer");
+    if (connection->pq_offered || connection->hello || unit.channel != 0) return refuse("PORTGATE-PQ-LATE", "PqOffer goes once, on channel 0, before Hello");
+    connection->pq_offered = true;
+    const Value* key = map.get(1);
+    const auto* bytes = key ? key->as_bytes() : nullptr;
+    if (uint_or(map, 0, 0) != pq::kSuiteMlKem768 || !bytes) return refuse("PORTGATE-PQ-BAD-OFFER", "unknown suite or missing encapsulation key");
+    std::vector<std::uint8_t> ciphertext;
+    pq::Keys keys;
+    std::string error;
+    if (!pq::encapsulate(std::vector<std::uint8_t>(epoch_.begin(), epoch_.end()), *bytes, ciphertext, keys, error))
+        return refuse("PORTGATE-PQ-BAD-OFFER", error);
+    const auto accept = link::control(link::Type::PqAccept, 0,
+                                      Value::map({{0, Value::uint(pq::kSuiteMlKem768)}, {1, Value::bytes(cbor::Bytes(ciphertext.begin(), ciphertext.end()))}}));
+    // Armed before queuing: the writer sends PqAccept as is and seals everything after it.
+    connection->pq->arm(keys, link::encode(accept));
+    send(connection, accept);
+    log(LogLevel::Info, "connection " + std::to_string(connection->id) + " uses the post-quantum layer (ML-KEM-768)");
 }
 
 void Agent::request_handover(const std::shared_ptr<Connection>& connection, Port& port, const Value& map, std::uint64_t now) {
@@ -1166,13 +1202,15 @@ void Agent::send_error(const std::shared_ptr<Connection>& connection, const std:
 }
 
 void Agent::send_hello(const std::shared_ptr<Connection>& connection) {
-    send(connection, link::control(link::Type::Hello, 0,
-                                   Value::map({{0, Value::uint(link::kVersion)},
-                                               {1, Value::text("agent")},
-                                               {2, Value::text(config_.agent_id)},
-                                               {3, id_value(epoch_)},
-                                               {4, Value::text(config_.platform_profile)},
-                                               {5, Value::uint(config_.max_unit_bytes)}})));
+    std::map<std::uint64_t, Value> hello{{0, Value::uint(link::kVersion)},
+                                         {1, Value::text("agent")},
+                                         {2, Value::text(config_.agent_id)},
+                                         {3, id_value(epoch_)},
+                                         {4, Value::text(config_.platform_profile)},
+                                         {5, Value::uint(config_.max_unit_bytes)}};
+    // EDC #712: the post-quantum layer this connection accepts (spec/link-v1.md § Post-quantum layer).
+    if (connection->pq) hello.emplace(6, Value::uint(pq::kSuiteMlKem768));
+    send(connection, link::control(link::Type::Hello, 0, Value::map(std::move(hello))));
     std::vector<Value> ports;
     std::unique_lock<std::mutex> lock(mutex_);
     for (const auto& port : ports_) {
