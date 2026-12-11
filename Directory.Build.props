@@ -8,5 +8,14 @@
     <Version>0.7.0-preview.1</Version>
     <Product>PortGate</Product>
     <RepositoryUrl>https://github.com/kalyx-ar/PortGate</RepositoryUrl>
+    <!-- Lo compilado queda bajo .build: bin/obj por proyecto y package para los nupkg; el agente nativo se configura con cmake -B .build/native/{plataforma}.
+         Quien aloja PortGate puede pasar PortGateBuildRoot (EDC usa .build/{perfil}/ASTM/PortGate/). -->
+    <PortGateBuildRoot Condition="'$(PortGateBuildRoot)' == ''">$(MSBuildThisFileDirectory).build/</PortGateBuildRoot>
+    <PortGateBuildRoot Condition="!HasTrailingSlash('$(PortGateBuildRoot)')">$(PortGateBuildRoot)/</PortGateBuildRoot>
+    <!-- bin/ y obj/ junto al proyecto son restos de la salida anterior: nunca se compilan como fuente. -->
+    <DefaultItemExcludes>$(DefaultItemExcludes);bin/**;obj/**</DefaultItemExcludes>
+    <BaseOutputPath>$(PortGateBuildRoot)bin/$(MSBuildProjectName)/</BaseOutputPath>
+    <BaseIntermediateOutputPath>$(PortGateBuildRoot)obj/$(MSBuildProjectName)/</BaseIntermediateOutputPath>
+    <PackageOutputPath>$(PortGateBuildRoot)package/</PackageOutputPath>
   </PropertyGroup>
 </Project>
