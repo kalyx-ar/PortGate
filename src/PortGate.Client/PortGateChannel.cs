@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Net.Security;
 using System.Runtime.CompilerServices;
 using System.Threading.Channels;
 
@@ -18,6 +19,10 @@ public sealed record PortGateOptions(string ControllerId, string PortId)
 
     /// <summary>Answer of this owner to a cooperative handover request; null keeps the port (spec/admin-v1.md).</summary>
     public Func<PortGateHandoverRequest, bool>? HandoverDecision { get; init; }
+
+    /// <summary>The post-quantum layer of a dialed TLS connection (EDC #712): used by default when the agent offers it and this platform has ML-KEM.
+    /// Connections the agent dials (<see cref="PortGateListener"/>) stay on TLS alone.</summary>
+    public PortGatePostQuantumMode PostQuantum { get; init; } = PortGatePostQuantumMode.Prefer;
 }
 
 public sealed record PortGateHandoverRequest(ulong HandoverId, string Requester, string? Reason, TimeSpan Timeout);
@@ -88,6 +93,9 @@ public sealed class PortGateChannel : IAsyncDisposable
 
     public Guid AgentEpoch { get; }
 
+    /// <summary>What protects this connection (EDC #712): TLS alone (<see cref="PortGateLinkProtection.Classic"/>) or TLS and the post-quantum layer.</summary>
+    public PortGateLinkProtection Protection { get; private init; }
+
     public PortGatePortInfo Port { get; }
 
     /// <summary>Stream of the current tenure, or null while the port is not held.</summary>
@@ -99,7 +107,7 @@ public sealed class PortGateChannel : IAsyncDisposable
         timeout.CancelAfter(options.HandshakeTimeout);
         // TLS is decided by the endpoint and never downgraded; the agent verifies the client certificate (mTLS) or PSK.
         var stream = await agent.ConnectAsync(timeout.Token).ConfigureAwait(false);
-        return await OpenAsync(stream, options, cancellationToken).ConfigureAwait(false);
+        return await OpenCoreAsync(stream, options, negotiate: true, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -107,7 +115,10 @@ public sealed class PortGateChannel : IAsyncDisposable
     /// agent-initiated mode (<see cref="PortGateListener"/>). Answering Hello as a controller gives it that role.
     /// The channel owns <paramref name="stream"/>.
     /// </summary>
-    public static async Task<PortGateChannel> OpenAsync(Stream stream, PortGateOptions options, CancellationToken cancellationToken)
+    public static Task<PortGateChannel> OpenAsync(Stream stream, PortGateOptions options, CancellationToken cancellationToken) =>
+        OpenCoreAsync(stream, options, negotiate: false, cancellationToken);
+
+    private static async Task<PortGateChannel> OpenCoreAsync(Stream stream, PortGateOptions options, bool negotiate, CancellationToken cancellationToken)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(options.HandshakeTimeout);
@@ -115,6 +126,10 @@ public sealed class PortGateChannel : IAsyncDisposable
         {
             var decoder = new LinkDecoder(options.MaxUnitBytes);
             var units = new List<LinkUnit>();
+            var protection = stream is SslStream ? PortGateLinkProtection.Classic : PortGateLinkProtection.Plain;
+            if (negotiate && options.PostQuantum != PortGatePostQuantumMode.Off)
+                (stream, protection) = await PostQuantumLayer.NegotiateAsync(stream, decoder, units, options.PostQuantum, ReceiveAsync, WriteAsync, timeout.Token)
+                    .ConfigureAwait(false);
             await WriteAsync(stream, LinkUnit.Control(LinkType.Hello, 0, LinkCbor.Map((0, 1UL), (1, "controller"), (2, options.ControllerId))), timeout.Token).ConfigureAwait(false);
             var hello = await ReceiveAsync(stream, decoder, units, LinkType.Hello, timeout.Token).ConfigureAwait(false);
             var capabilities = await ReceiveAsync(stream, decoder, units, LinkType.Capabilities, timeout.Token).ConfigureAwait(false);
@@ -129,7 +144,7 @@ public sealed class PortGateChannel : IAsyncDisposable
                 var info = new PortGatePortInfo(options.PortId, p.GetValueOrDefault(1UL) as string, (int)(p.GetValueOrDefault(5UL) as ulong? ?? 16 * 1024),
                     device is null ? null : (device.GetValueOrDefault(0UL) as ulong?) switch { 0 => "serial", 1 => "tcp", 2 => "tcp-listen", _ => null },
                     PortGateDevices.Serial(device)) { ObserverSoftKill = capabilities.Map()?.GetValueOrDefault(1UL) is true };
-                var channel = new PortGateChannel(stream, options, (ushort)(i + 1), epoch, info);
+                var channel = new PortGateChannel(stream, options, (ushort)(i + 1), epoch, info) { Protection = protection };
                 channel.Start(decoder, units);
                 return channel;
             }

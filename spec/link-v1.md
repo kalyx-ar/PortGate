@@ -23,7 +23,9 @@ CBOR (RFC 8949) with deterministic encoding: definite lengths, shortest integer 
 
 | Type | Name | Direction | Map |
 |---|---|---|---|
-| 0x01 | Hello | both | 0 version uint, 1 role tstr (`agent`/`controller`), 2 id tstr, 3 agentEpoch bstr(16) (agent), 4 platform tstr, 5 maxUnitBytes uint |
+| 0x01 | Hello | both | 0 version uint, 1 role tstr (`agent`/`controller`), 2 id tstr, 3 agentEpoch bstr(16) (agent), 4 platform tstr, 5 maxUnitBytes uint, 6 postQuantum uint (agent, optional: 1 = ML-KEM-768 layer accepted on this connection) |
+| 0x08 | PqOffer | host → agent | 0 suite uint (1), 1 encapsulationKey bstr(1184) — before the controller's Hello, see § Post-quantum layer |
+| 0x09 | PqAccept | agent → host | 0 suite uint (1), 1 ciphertext bstr(1088); every later unit travels in the layer |
 | 0x02 | Capabilities | agent → host | 0 ports: array of {0 portId tstr, 1 instrumentId tstr, 2 ownership uint (0 none, 1 advisory, 2 enforced), 3 traceCapture uint (0 none, 1 ram, 2 durable), 4 serialSignals bool, 5 maxRecordBytes uint, 6 queuedAcquisition bool, 7 device map in force (spec/admin-v1.md § Configuration map), so a controller can compare serial settings}, 1 observerSoftKill bool, 2 latencyProbe bool (optional) |
 | 0x10 | Acquire | host → agent | 0 requestId uint, 1 priority int, 2 deadlineMs uint |
 | 0x11 | Queued | agent → host | 0 requestId uint, 1 position uint |
@@ -67,6 +69,55 @@ The controller measures round-trip time with its own monotonic clock and matches
 
 `Tls` mode (Mbed TLS 4.1 LTS in PortGate) requires TLS 1.2 or 1.3 (`minimumVersion` may force 1.3) and, by default, a client certificate that chains to `clientCa`. The `controllerId` of `Hello` must equal the certificate subject CN, or the certificate SHA-256 (DER) must equal the `certificateSha256` configured for that controller; otherwise the agent answers `Error` `PORTGATE-IDENTITY-MISMATCH` and closes. A `Tls` endpoint never falls back to plain text, and an agent built without TLS refuses to start such an endpoint.
 
+
+## Post-quantum layer (EDC #712, PortGate #3)
+
+A TLS endpoint can add a second, post-quantum protection inside TLS. TLS (ECDHE) and the layer must both be broken to read the traffic, so a recording made today stays closed to a future quantum computer. The layer uses ML-KEM-768 (FIPS 203, [mlkem-native](https://github.com/pq-code-package/mlkem-native) v2.1.0 in the agent), HKDF-SHA256 and AES-256-GCM.
+
+**When it is offered:**
+
+- The agent offers the layer only on dialed Link connections over TLS, and only when it was built with the layer (not in Windows XP builds).
+- It says so in its `Hello` with field 6 = 1.
+- Agent-initiated connections, the administration endpoint and `Plain` mode do not offer it.
+
+**Negotiation:**
+
+1. The agent sends `Hello` and `Capabilities` as always, in TLS only.
+2. A controller that wants the layer reads the agent `Hello`. If field 6 is 1, it sends `PqOffer` on channel 0, **before its own `Hello`**, with a fresh ML-KEM-768 encapsulation key. It then sends nothing more until `PqAccept`.
+3. The agent checks the key (FIPS 203 modulus check), encapsulates and answers `PqAccept` with the ciphertext.
+4. From the byte after `PqAccept` (agent → controller), and from the first byte the controller sends after receiving it, every byte of the connection travels in records.
+
+**Refusals:** a second `PqOffer`, one after `Hello` or one on another channel gets `Error` `PORTGATE-PQ-LATE`. A malformed key or an unknown suite gets `PORTGATE-PQ-BAD-OFFER`. An offer where the layer is not offered gets `PORTGATE-PQ-UNAVAILABLE`. All of them close the connection.
+
+**Compatibility:** a controller that does not ask keeps the earlier handshake. Field 6 is an unknown key for it, and it is ignored.
+
+**Keys:**
+
+- `salt = SHA-256("portgate-pq/1" ‖ agentEpoch ‖ encapsulationKey ‖ ciphertext)`.
+- `kC2A = HKDF-SHA256(ikm = shared secret, salt, info = "portgate-pq/1 controller->agent", 32)`.
+- `kA2C`: the same with `info = "portgate-pq/1 agent->controller"`.
+
+**Records:**
+
+- Format: `length` (4 bytes, big-endian, of ciphertext and tag), then the ciphertext and the 16-byte tag.
+- Size: the plaintext is 1 to 16384 bytes. A larger write is split into several records.
+- AES-256-GCM:
+  - key `kC2A` (direction 0) or `kA2C` (direction 1);
+  - nonce = 4 zero bytes ‖ sequence (8 bytes, big-endian), counting the records of that direction from 0;
+  - associated data = `"portgate-pq/1"` ‖ direction (1 byte) ‖ `length` (4 bytes).
+- Errors: a record that does not authenticate, is out of range or would reuse a sequence closes the connection.
+
+**What stays outside the layer:** the agent's `Hello` and `Capabilities` (identity, platform and ports) travel protected by TLS only. Serial data, observations, events and the controller's identity travel in the layer.
+
+**Vectors:** `conformance/link-v1/pq-vectors.txt`, checked by the native tests and by the .NET SDK.
+
+**SDK:**
+
+- `PortGateOptions.PostQuantum`:
+  - `Prefer` (default) uses the layer when the agent offers it and the platform has ML-KEM: Windows 11 24H2 or later, or Linux with OpenSSL 3.5 or later;
+  - `Require` refuses the connection otherwise (`PORTGATE-CH-PQ-REQUIRED`);
+  - `Off` never uses it.
+- `PortGateChannel.Protection` says `Plain`, `Classic` or `Hybrid`.
 ## COM virtual y soft kill switch por observador (PortGate 0.5, EDC #404)
 
 SerialData conserva exclusivamente los bytes del dispositivo. Capabilities agrega 1 observerSoftKill=true; cada puerto lleva 8 nombre VCOM y 9 guarda ms. Los identificadores 0x27/0x28 del intérprete retirado quedan reservados y no se reutilizan.

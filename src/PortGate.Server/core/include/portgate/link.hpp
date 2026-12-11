@@ -25,6 +25,8 @@ constexpr std::uint16_t kFlagCritical = 0x8000;
 enum class Type : std::uint8_t {
     Hello = 0x01,
     Capabilities = 0x02,
+    PqOffer = 0x08,   // controller → agent, before its Hello (EDC #712): ML-KEM-768 encapsulation key
+    PqAccept = 0x09,  // agent → controller: ciphertext; every later unit travels in the post-quantum layer
     Acquire = 0x10,
     Queued = 0x11,
     Granted = 0x12,

@@ -1,0 +1,6 @@
+# PortGate Link v1 post-quantum layer vectors (EDC #712): <name> <hex>
+# Inputs: shared secret 000102…1f (32 bytes), agent epoch 16 × aa, encapsulation key 1184 × 01, ciphertext 1088 × 02.
+# Record: "PortGate" (ASCII) sealed controller → agent (direction 0) with sequence 1.
+pq-key-controller-to-agent 2906e5c8e0618a3a5d32e566d7fa900c0c52537fc1dd1e0c600e29292bec3515
+pq-key-agent-to-controller 8e745d03bef33d6be0b0cacef775deabf6778e9d9cd536f37c8832174fff249e
+pq-record-controller-seq1-PortGate 0000001849a65b56c5c71de4d45b5e2932529f2a1a54fd6280295172
